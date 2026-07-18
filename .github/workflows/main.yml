@@ -1,113 +1,288 @@
-name: RDP
+# ===================================================================
+# INFINITE RDP - GitHub Actions + Tailscale
+# S2C Flow Bot v13.7.9: auto-install + auto-start on every session
+# Compatible with s2c_flow_audited_v2.zip (rename to readytorunS2CFLOW.zip)
+# ===================================================================
+# GitHub Actions windows-latest pre-installed:
+#   - Google Chrome 150.0.7871.47  <- bot auto-detects via Windows registry
+#   - Python 3.11.9                <- we use setup-python@v5 (fast, cached)
+#   - Microsoft Edge 150            <- fallback browser
+# ===================================================================
+name: Infinite RDP
 
 on:
   workflow_dispatch:
+    inputs:
+      chain_run:
+        description: 'Auto-chain run (leave blank for first start)'
+        required: false
+        default: 'false'
+  repository_dispatch:
+    types: [rdp-restart]
 
 jobs:
-  secure-rdp:
+  rdp-session:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 345
 
     steps:
-      - name: Configure Core RDP Settings
+      # --- 1. Enable RDP + Dashboard Port ----------------------------------
+      - name: Enable RDP
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
-
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-S2C" 2>$null
+          netsh advfirewall firewall add rule name="RDP-S2C" dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall delete rule name="S2C-Dashboard" 2>$null
+          netsh advfirewall firewall add rule name="S2C-Dashboard" dir=in action=allow protocol=TCP localport=5000
           Restart-Service -Name TermService -Force
+          Write-Host "[OK] RDP + Dashboard port 5000 opened"
 
-      - name: Create RDP User with Secure Password
+      # --- 2. Create Fixed RDP User ---------------------------------------
+      - name: Create RDP User
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-          }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $password = "${{ secrets.RDP_PASSWORD }}"
+          if (-not $password) { $password = "S2CFlow@2026!" }
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+          if (-not (Get-LocalUser -Name "RDPUser" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDPUser" -Password $securePass -AccountNeverExpires
+            Add-LocalGroupMember -Group "Administrators" -Member "RDPUser"
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDPUser"
+            Write-Host "[OK] User Created"
+          } else {
+            Set-LocalUser -Name "RDPUser" -Password $securePass
+            Write-Host "[OK] User Updated"
+          }
+          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+
+      # --- 3. Setup Python (pre-installed on runner, just activate) ------
+      # GitHub Actions windows-latest already has Python 3.11.9.
+      # Using setup-python@v5 is 10x faster than downloading the installer.
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # --- 4. Verify Chrome is installed --------------------------------
+      # GitHub Actions windows-latest has Chrome 150 pre-installed.
+      # The bot auto-detects this via Windows registry (BLBeacon).
+      - name: Verify Chrome
+        run: |
+          $chromePath = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          if (Test-Path $chromePath) {
+            $version = (Get-Item $chromePath).VersionInfo.ProductVersion
+            Write-Host "[OK] Google Chrome $version found"
+            try {
+              $regVer = (Get-ItemProperty -Path "HKLM:\Software\Google\Chrome\BLBeacon" -Name "version" -ErrorAction Stop).version
+              Write-Host "[OK] Registry BLBeacon: $regVer"
+            } catch {
+              try {
+                $regVer = (Get-ItemProperty -Path "HKCU:\Software\Google\Chrome\BLBeacon" -Name "version" -ErrorAction Stop).version
+                Write-Host "[OK] Registry BLBeacon: $regVer"
+              } catch {
+                Write-Host "[WARN] Registry BLBeacon not found - bot uses Chrome 150 fallback"
+              }
+            }
+          } else {
+            Write-Host "[WARN] Chrome not at default path - installing via winget..."
+            winget install Google.Chrome --silent --accept-package-agreements --accept-source-agreements 2>$null
+          }
+          python --version
+
+      # --- 5. Clone Repo & Extract S2C Flow Bot --------------------------
+      - name: Clone Repo and Setup Bot
+        run: |
+          $botDir  = "C:\s2c_flow"
+          $repoDir = "C:\repo_clone"
+          $zipName = "readytorunS2CFLOW.zip"
+
+          Write-Host "[DOWNLOAD] Cloning repo..."
+          $repoUrl = "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git clone --depth 1 $repoUrl $repoDir
+          if ($LASTEXITCODE -ne 0) { Write-Error "[ERROR] Clone failed"; exit 1 }
+          Write-Host "[OK] Repo cloned"
+
+          $zipPath = "$repoDir\$zipName"
+          if (-not (Test-Path $zipPath)) {
+            Write-Error "[ERROR] $zipName not found in repo root! Put the bot zip in the repo root."
+            exit 1
+          }
+          Write-Host "[EXTRACT] Extracting $zipName to $botDir..."
+          if (Test-Path $botDir) { Remove-Item $botDir -Recurse -Force }
+          Expand-Archive -Path $zipPath -DestinationPath $botDir -Force
+
+          # Handle nested single subfolder (e.g. s2c_audit/ inside zip)
+          $subFolders = Get-ChildItem $botDir -Directory
+          if ($subFolders.Count -eq 1 -and (Get-ChildItem $botDir -File).Count -eq 0) {
+            $inner = $subFolders[0].FullName
+            Get-ChildItem $inner | Move-Item -Destination $botDir -Force
+            Remove-Item $inner -Force -ErrorAction SilentlyContinue
           }
 
+          Remove-Item $repoDir -Recurse -Force
+          Write-Host "[OK] Bot ready at $botDir"
+          Get-ChildItem $botDir | Select-Object Name | Format-Table -HideTableHeaders
+
+      # --- 6. Install Python Packages + Playwright Chromium --------------
+      - name: Install Packages and Playwright
+        run: |
+          $botDir = "C:\s2c_flow"
+          Write-Host "[SETUP] Installing requirements..."
+          python -m pip install --upgrade pip -q
+          python -m pip install -r "$botDir\requirements.txt" -q
+          Write-Host "[DOWNLOAD] Installing Playwright Chromium (fallback)..."
+          python -m playwright install chromium
+          Write-Host "[OK] All packages + Chromium installed"
+
+      # --- 7. Start S2C Flow Bot (background, no login needed) -----------
+      - name: Start S2C Flow Bot
+        shell: powershell
+        run: |
+          $botDir = "C:\s2c_flow"
+          $port   = 5000
+
+          Write-Host "[*] Starting S2C Flow Bot..."
+
+          $proc = Start-Process `
+            -FilePath "python" `
+            -ArgumentList "app.py" `
+            -WorkingDirectory $botDir `
+            -WindowStyle Hidden `
+            -PassThru
+
+          $botPid = $proc.Id
+          Write-Host "[*] Bot started (PID $botPid)"
+
+          Write-Host "[*] Waiting for Flask (max 90s)..."
+          $ready = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $r = Invoke-WebRequest -Uri "http://localhost:$port" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+              if ($r.StatusCode -eq 200) {
+                $ready = $true
+                Write-Host "[OK] Flask ready after $($i * 2)s"
+                break
+              }
+            } catch {}
+          }
+          if (-not $ready) {
+            Write-Host "[WARN] Flask not responding after 90s - checking process..."
+            $alive = Get-Process -Id $botPid -ErrorAction SilentlyContinue
+            if ($alive) {
+              Write-Host "[INFO] Process alive - Flask may still be starting"
+            } else {
+              Write-Host "[ERROR] Process died - check requirements.txt and app.py"
+            }
+          }
+          echo "BOT_PID=$botPid" >> $env:GITHUB_ENV
+          Write-Host "[OK] Bot launch complete"
+
+      # --- 8. Install Tailscale ------------------------------------------
       - name: Install Tailscale
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" `
+            -OutFile "$env:TEMP\tailscale.msi" -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i","`"$env:TEMP\tailscale.msi`"","/quiet","/norestart" -Wait
+          Remove-Item "$env:TEMP\tailscale.msi" -Force
+          Write-Host "[OK] Tailscale Installed"
 
-      - name: Establish Tailscale Connection
+      # --- 9. Connect Tailscale ------------------------------------------
+      - name: Connect Tailscale
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up `
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" `
+            --hostname="s2c-rdp" `
+            --accept-routes
+          $tsIP = $null; $retries = 0
+          while (-not $tsIP -and $retries -lt 20) {
+            Start-Sleep -Seconds 3
+            $tsIP = & $tsExe ip -4 2>$null
+            $retries++
           }
-          
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
+          if (-not $tsIP) { Write-Error "[ERROR] Tailscale IP not found"; exit 1 }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
+          Write-Host "[OK] Tailscale Connected: $tsIP"
 
-      - name: Maintain Connection
+      # --- 10. Verify RDP ------------------------------------------------
+      - name: Verify RDP
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
-          while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+          $test = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $test.TcpTestSucceeded) { Write-Error "[ERROR] RDP port 3389 unreachable"; exit 1 }
+          Write-Host "[OK] RDP Ready on port 3389"
+
+      # --- 11. Connection Info -------------------------------------------
+      - name: Connection Info
+        run: |
+          Write-Host ""
+          Write-Host "+==============================================="
+          Write-Host "|       S2C FLOW RDP READY                     |"
+          Write-Host "+===============================================|"
+          Write-Host "|  Tailscale IP  : $env:TAILSCALE_IP"
+          Write-Host "|  Username      : RDPUser"
+          Write-Host "|  Password      : $env:RDP_PASS"
+          Write-Host "|  RDP Port      : 3389"
+          Write-Host "|  Dashboard URL : http://$($env:TAILSCALE_IP):5000"
+          Write-Host "+===============================================|"
+          Write-Host "|  From your device (laptop/mobile):           |"
+          Write-Host "|  1. Install Tailscale + login same account    |"
+          Write-Host "|  2. Open browser - Dashboard URL above        |"
+          Write-Host "|  3. Paste proxies - Configure - Start!         |"
+          Write-Host "+==============================================="
+          Write-Host ""
+          Write-Host "BOT IS RUNNING - Dashboard accessible via Tailscale"
+
+      # --- 12. Keep Alive + Auto-Restart (5h 30m) ------------------------
+      - name: Keep Alive - Monitor Bot and Schedule Next Session
+        shell: powershell
+        run: |
+          $waitSeconds   = 19800
+          $checkInterval = 300
+          $elapsed       = 0
+          $botDir        = "C:\s2c_flow"
+          $port          = 5000
+
+          Write-Host "[TIMER] Session running... next restart in 5h 30m"
+          Write-Host "[MONITOR] Bot health check every 5 min"
+
+          while ($elapsed -lt $waitSeconds) {
+            Start-Sleep -Seconds $checkInterval
+            $elapsed += $checkInterval
+            $remaining = $waitSeconds - $elapsed
+            $hrs  = [math]::Floor($remaining / 3600)
+            $mins = [math]::Floor(($remaining % 3600) / 60)
+
+            $botAlive = $false
+            try {
+              $r = Invoke-WebRequest -Uri "http://localhost:$port" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+              if ($r.StatusCode -eq 200) { $botAlive = $true }
+            } catch {}
+
+            if ($botAlive) {
+              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [OK] Bot OK | ${hrs}h ${mins}m left | $env:TAILSCALE_IP"
+            } else {
+              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [WARN] Bot not responding - restarting..."
+              $proc = Start-Process -FilePath "python" -ArgumentList "app.py" -WorkingDirectory $botDir -WindowStyle Hidden -PassThru
+              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [RESTART] Bot restarted (PID $($proc.Id))"
+              Start-Sleep -Seconds 15
+            }
+          }
+
+          Write-Host "[RESTART] Triggering next session..."
+          $headers = @{
+            "Authorization" = "Bearer ${{ secrets.GITHUB_TOKEN }}"
+            "Accept"        = "application/vnd.github.v3+json"
+            "Content-Type"  = "application/json"
+          }
+          $body = @{ event_type = "rdp-restart" } | ConvertTo-Json
+          try {
+            Invoke-RestMethod `
+              -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" `
+              -Method POST -Headers $headers -Body $body
+            Write-Host "[OK] Next session triggered!"
+          } catch {
+            Write-Host "[WARN] Auto-trigger failed - manual restart needed"
           }
