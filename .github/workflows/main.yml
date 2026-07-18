@@ -1,35 +1,29 @@
 # ===================================================================
-# INFINITE RDP — Full Auto-Setup + S2C Flow Bot Ready on Desktop
+# RDP — Full Auto-Setup + S2C Flow Bot Ready on Desktop
+# Runs for full 6 hours (GitHub Actions max), then stops.
+# NO auto-restart. Manually re-run when needed.
 # ===================================================================
 # What this does:
 #   1. Enables RDP, creates RDPUser
 #   2. Pre-installs Python packages + Playwright + Chrome (ALL done by workflow)
-#   3. Extracts S2C Flow bot to Desktop (C:\S2C_Flow + shortcut on RDPUser desktop)
+#   3. Extracts S2C Flow bot to C:\S2C_Flow + shortcut on RDPUser desktop
 #   4. Installs Tailscale for remote access
 #   5. Bot is NOT auto-started — YOU run START.bat from desktop after RDP login
-#   6. Auto-restarts every 5h30m (needs GH_PAT secret)
+#   6. Session runs for 6 hours, then stops automatically
 # ===================================================================
 # REQUIRED GITHUB SECRETS:
 #   1. TAILSCALE_AUTH_KEY  → Tailscale Admin → Settings → Keys → Generate Auth Key
 #   2. RDP_PASSWORD        → Your RDP password (e.g. S2CFlow@2026!)
-#   3. GH_PAT              → GitHub → Settings → Developer Settings → Tokens (classic) → repo scope
 # ===================================================================
-name: Infinite RDP — S2C Flow Ready
+name: RDP — S2C Flow Ready
 
 on:
   workflow_dispatch:
-    inputs:
-      chain_run:
-        description: 'Auto-chain run (leave blank for first start)'
-        required: false
-        default: 'false'
-  repository_dispatch:
-    types: [rdp-restart]
 
 jobs:
   rdp-session:
     runs-on: windows-latest
-    timeout-minutes: 345
+    timeout-minutes: 360
 
     steps:
       # --- 1. Enable RDP + Dashboard Port ----------------------------------
@@ -127,10 +121,10 @@ jobs:
           Write-Host "[OK] Bot extracted to $botDir"
           Get-ChildItem $botDir | Select-Object Name | Format-Table -HideTableHeaders
 
-      # --- 6. Pre-install ALL Python packages + Playwright --------------
+      # --- 6. Pre-install ALL Python packages + Playwright + Fonts --------
       # This runs DURING the workflow (before you login), so when you
       # run START.bat later it skips installation and starts instantly.
-      - name: Pre-install Packages + Playwright + Chrome Driver
+      - name: Pre-install Packages + Playwright + Fonts
         run: |
           $botDir = "C:\S2C_Flow"
           Write-Host "[SETUP] Pre-installing everything so START.bat is instant..."
@@ -147,12 +141,12 @@ jobs:
           $fontDir = "$botDir\fonts"
           New-Item -ItemType Directory -Path $fontDir -Force | Out-Null
           $fonts = @(
-            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Regular.ttf", "Roboto-Regular.ttf"),
-            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Bold.ttf", "Roboto-Bold.ttf"),
-            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Medium.ttf", "Roboto-Medium.ttf"),
-            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Light.ttf", "Roboto-Light.ttf"),
-            @("https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf", "NotoSans-Regular.ttf"),
-            @("https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Bold.ttf", "NotoSans-Bold.ttf")
+            @("https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-400-normal.ttf", "Roboto-Regular.ttf"),
+            @("https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-700-normal.ttf", "Roboto-Bold.ttf"),
+            @("https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-500-normal.ttf", "Roboto-Medium.ttf"),
+            @("https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/latin-300-normal.ttf", "Roboto-Light.ttf"),
+            @("https://cdn.jsdelivr.net/fontsource/fonts/noto-sans@latest/latin-400-normal.ttf", "NotoSans-Regular.ttf"),
+            @("https://cdn.jsdelivr.net/fontsource/fonts/noto-sans@latest/latin-700-normal.ttf", "NotoSans-Bold.ttf")
           )
           foreach ($f in $fonts) {
             $dest = "$fontDir\$($f[1])"
@@ -211,7 +205,7 @@ jobs:
           Set-Content -Path $batPath -Value $batLines -Encoding ASCII
           Write-Host "[OK] START_S2C_Flow.bat created on RDPUser desktop"
 
-          # Also create a "Dashboard" shortcut to open browser
+          # Also create a Dashboard shortcut to open browser
           $wsShell = New-Object -ComObject WScript.Shell
           $shortcut = $wsShell.CreateShortcut("$rdpDesktop\S2C Dashboard.lnk")
           $shortcut.TargetPath = "C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -274,31 +268,30 @@ jobs:
           Write-Host "|  Username      : RDPUser"
           Write-Host "|  Password      : $env:RDP_PASS"
           Write-Host "|  RDP Port      : 3389"
+          Write-Host "|  Session       : 6 hours (no auto-restart)    |"
           Write-Host "+===============================================+"
           Write-Host "|  STEPS AFTER RDP LOGIN:                       |"
           Write-Host "|  1. Double-click START_S2C_Flow.bat on desktop|"
           Write-Host "|  2. Wait for Flask dashboard to start         |"
-          Write-Host "|  3. Open Chrome → localhost:5000              |"
-          Write-Host "|  4. Paste proxies + smartlinks → Start!        |"
-          Write-Host "|  5. Bot opens real Chrome windows visually     |"
+          Write-Host "|  3. Open Chrome to localhost:5000              |"
+          Write-Host "|  4. Paste proxies + smartlinks -> Start!      |"
+          Write-Host "|  5. Bot opens real Chrome windows visually    |"
           Write-Host "+===============================================+"
-          Write-Host "|  All packages PRE-INSTALLED. No waiting!      |"
-          Write-Host "|  Bot is on Desktop, NOT auto-started.         |"
+          Write-Host "|  All packages PRE-INSTALLED. No waiting!     |"
+          Write-Host "|  Bot is on Desktop, NOT auto-started.        |"
+          Write-Host "|  Session ends after 6 hours automatically.  |"
           Write-Host "+===============================================+"
 
-      # --- 12. Keep Alive + Auto-Restart (5h 30m) ------------------------
-      - name: Keep Alive + Auto-Restart
+      # --- 12. Keep Alive (6 hours, no auto-restart) ---------------------
+      - name: Keep Alive — 6 Hour Timer
         shell: powershell
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          $waitSeconds   = 19800   # 5h 30m
-          $checkInterval = 300     # 5 min
+          $waitSeconds   = 21600  # 6 hours = 360 min (GitHub max)
+          $checkInterval = 600    # 10 min
 
-          Write-Host "[TIMER] Session running... auto-restart in 5h 30m"
+          Write-Host "[TIMER] Session running for 6 hours. No auto-restart."
           Write-Host "[INFO] Bot is ready on Desktop. Login via RDP and run START_S2C_Flow.bat"
 
-          # Simple keep-alive: just wait and monitor
           $elapsed = 0
           while ($elapsed -lt $waitSeconds) {
             Start-Sleep -Seconds $checkInterval
@@ -309,36 +302,5 @@ jobs:
             Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Session alive | ${hrs}h ${mins}m left"
           }
 
-          Write-Host "[RESTART] Triggering next session via PAT..."
-
-          if (-not $env:GH_PAT) {
-            Write-Host "[ERROR] GH_PAT secret not set! Auto-restart will fail."
-            Write-Host "[INFO] Add GH_PAT: GitHub Settings → Developer Settings → Tokens → repo scope"
-            exit 1
-          }
-
-          $headers = @{
-            "Authorization" = "Bearer $env:GH_PAT"
-            "Accept"        = "application/vnd.github.v3+json"
-            "Content-Type"  = "application/json"
-          }
-          $body = @{ event_type = "rdp-restart" } | ConvertTo-Json
-
-          $maxRetries = 3
-          $success = $false
-          for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
-            try {
-              Invoke-RestMethod `
-                -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" `
-                -Method POST -Headers $headers -Body $body
-              Write-Host "[OK] Next session triggered (attempt $attempt)!"
-              $success = $true
-              break
-            } catch {
-              Write-Host "[WARN] Trigger attempt $attempt failed: $_"
-              Start-Sleep -Seconds 10
-            }
-          }
-          if (-not $success) {
-            Write-Host "[ERROR] All trigger attempts failed. Manual restart needed."
-          }
+          Write-Host "[DONE] 6 hours complete. Session ending."
+          Write-Host "[INFO] To restart: go to Actions tab -> Run workflow again."
