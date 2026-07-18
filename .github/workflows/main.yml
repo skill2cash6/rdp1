@@ -1,14 +1,20 @@
 # ===================================================================
-# INFINITE RDP - GitHub Actions + Tailscale
-# S2C Flow Bot v13.7.9: auto-install + auto-start on every session
-# Compatible with s2c_flow_audited_v2.zip (rename to readytorunS2CFLOW.zip)
+# INFINITE RDP — Full Auto-Setup + S2C Flow Bot Ready on Desktop
 # ===================================================================
-# GitHub Actions windows-latest pre-installed:
-#   - Google Chrome 150.0.7871.47  <- bot auto-detects via Windows registry
-#   - Python 3.11.9                <- we use setup-python@v5 (fast, cached)
-#   - Microsoft Edge 150            <- fallback browser
+# What this does:
+#   1. Enables RDP, creates RDPUser
+#   2. Pre-installs Python packages + Playwright + Chrome (ALL done by workflow)
+#   3. Extracts S2C Flow bot to Desktop (C:\S2C_Flow + shortcut on RDPUser desktop)
+#   4. Installs Tailscale for remote access
+#   5. Bot is NOT auto-started — YOU run START.bat from desktop after RDP login
+#   6. Auto-restarts every 5h30m (needs GH_PAT secret)
 # ===================================================================
-name: Infinite RDP
+# REQUIRED GITHUB SECRETS:
+#   1. TAILSCALE_AUTH_KEY  → Tailscale Admin → Settings → Keys → Generate Auth Key
+#   2. RDP_PASSWORD        → Your RDP password (e.g. S2CFlow@2026!)
+#   3. GH_PAT              → GitHub → Settings → Developer Settings → Tokens (classic) → repo scope
+# ===================================================================
+name: Infinite RDP — S2C Flow Ready
 
 on:
   workflow_dispatch:
@@ -39,7 +45,7 @@ jobs:
           Restart-Service -Name TermService -Force
           Write-Host "[OK] RDP + Dashboard port 5000 opened"
 
-      # --- 2. Create Fixed RDP User ---------------------------------------
+      # --- 2. Create RDP User ---------------------------------------------
       - name: Create RDP User
         run: |
           $password = "${{ secrets.RDP_PASSWORD }}"
@@ -56,17 +62,13 @@ jobs:
           }
           echo "RDP_PASS=$password" >> $env:GITHUB_ENV
 
-      # --- 3. Setup Python (pre-installed on runner, just activate) ------
-      # GitHub Actions windows-latest already has Python 3.11.9.
-      # Using setup-python@v5 is 10x faster than downloading the installer.
+      # --- 3. Setup Python 3.11 ------------------------------------------
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      # --- 4. Verify Chrome is installed --------------------------------
-      # GitHub Actions windows-latest has Chrome 150 pre-installed.
-      # The bot auto-detects this via Windows registry (BLBeacon).
+      # --- 4. Verify Chrome (needed for headed browser mode) -------------
       - name: Verify Chrome
         run: |
           $chromePath = "C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -90,10 +92,10 @@ jobs:
           }
           python --version
 
-      # --- 5. Clone Repo & Extract S2C Flow Bot --------------------------
-      - name: Clone Repo and Setup Bot
+      # --- 5. Clone Repo & Extract S2C Flow Bot to Desktop ----------------
+      - name: Clone Repo and Extract Bot
         run: |
-          $botDir  = "C:\s2c_flow"
+          $botDir  = "C:\S2C_Flow"
           $repoDir = "C:\repo_clone"
           $zipName = "readytorunS2CFLOW.zip"
 
@@ -105,14 +107,15 @@ jobs:
 
           $zipPath = "$repoDir\$zipName"
           if (-not (Test-Path $zipPath)) {
-            Write-Error "[ERROR] $zipName not found in repo root! Put the bot zip in the repo root."
+            Write-Error "[ERROR] $zipName not found in repo root!"
             exit 1
           }
-          Write-Host "[EXTRACT] Extracting $zipName to $botDir..."
+
+          Write-Host "[EXTRACT] Extracting to $botDir..."
           if (Test-Path $botDir) { Remove-Item $botDir -Recurse -Force }
           Expand-Archive -Path $zipPath -DestinationPath $botDir -Force
 
-          # Handle nested single subfolder (e.g. s2c_audit/ inside zip)
+          # Handle nested single subfolder
           $subFolders = Get-ChildItem $botDir -Directory
           if ($subFolders.Count -eq 1 -and (Get-ChildItem $botDir -File).Count -eq 0) {
             $inner = $subFolders[0].FullName
@@ -121,63 +124,109 @@ jobs:
           }
 
           Remove-Item $repoDir -Recurse -Force
-          Write-Host "[OK] Bot ready at $botDir"
+          Write-Host "[OK] Bot extracted to $botDir"
           Get-ChildItem $botDir | Select-Object Name | Format-Table -HideTableHeaders
 
-      # --- 6. Install Python Packages + Playwright Chromium --------------
-      - name: Install Packages and Playwright
+      # --- 6. Pre-install ALL Python packages + Playwright --------------
+      # This runs DURING the workflow (before you login), so when you
+      # run START.bat later it skips installation and starts instantly.
+      - name: Pre-install Packages + Playwright + Chrome Driver
         run: |
-          $botDir = "C:\s2c_flow"
-          Write-Host "[SETUP] Installing requirements..."
+          $botDir = "C:\S2C_Flow"
+          Write-Host "[SETUP] Pre-installing everything so START.bat is instant..."
           python -m pip install --upgrade pip -q
           python -m pip install -r "$botDir\requirements.txt" -q
-          Write-Host "[DOWNLOAD] Installing Playwright Chromium (fallback)..."
+          Write-Host "[OK] Python packages installed"
+          Write-Host "[SETUP] Installing Playwright Chromium (fallback browser)..."
           python -m playwright install chromium
-          Write-Host "[OK] All packages + Chromium installed"
+          python -m playwright install-deps chromium 2>$null
+          Write-Host "[OK] Playwright Chromium installed"
 
-      # --- 7. Start S2C Flow Bot (background, no login needed) -----------
-      - name: Start S2C Flow Bot
-        shell: powershell
-        run: |
-          $botDir = "C:\s2c_flow"
-          $port   = 5000
-
-          Write-Host "[*] Starting S2C Flow Bot..."
-
-          $proc = Start-Process `
-            -FilePath "python" `
-            -ArgumentList "app.py" `
-            -WorkingDirectory $botDir `
-            -WindowStyle Hidden `
-            -PassThru
-
-          $botPid = $proc.Id
-          Write-Host "[*] Bot started (PID $botPid)"
-
-          Write-Host "[*] Waiting for Flask (max 90s)..."
-          $ready = $false
-          for ($i = 0; $i -lt 45; $i++) {
-            Start-Sleep -Seconds 2
-            try {
-              $r = Invoke-WebRequest -Uri "http://localhost:$port" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-              if ($r.StatusCode -eq 200) {
-                $ready = $true
-                Write-Host "[OK] Flask ready after $($i * 2)s"
-                break
+          # Download Android fonts (for fingerprint authenticity)
+          Write-Host "[SETUP] Downloading fonts..."
+          $fontDir = "$botDir\fonts"
+          New-Item -ItemType Directory -Path $fontDir -Force | Out-Null
+          $fonts = @(
+            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Regular.ttf", "Roboto-Regular.ttf"),
+            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Bold.ttf", "Roboto-Bold.ttf"),
+            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Medium.ttf", "Roboto-Medium.ttf"),
+            @("https://github.com/googlefonts/roboto-3-classic/raw/main/src/hinted/Roboto-Light.ttf", "Roboto-Light.ttf"),
+            @("https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf", "NotoSans-Regular.ttf"),
+            @("https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Bold.ttf", "NotoSans-Bold.ttf")
+          )
+          foreach ($f in $fonts) {
+            $dest = "$fontDir\$($f[1])"
+            if (-not (Test-Path $dest)) {
+              try {
+                Invoke-WebRequest -Uri $f[0] -OutFile $dest -UseBasicParsing
+                Write-Host "  [OK] $($f[1])"
+              } catch {
+                Write-Host "  [WARN] Failed: $($f[1])"
               }
-            } catch {}
-          }
-          if (-not $ready) {
-            Write-Host "[WARN] Flask not responding after 90s - checking process..."
-            $alive = Get-Process -Id $botPid -ErrorAction SilentlyContinue
-            if ($alive) {
-              Write-Host "[INFO] Process alive - Flask may still be starting"
             } else {
-              Write-Host "[ERROR] Process died - check requirements.txt and app.py"
+              Write-Host "  [OK] $($f[1]) (exists)"
             }
           }
-          echo "BOT_PID=$botPid" >> $env:GITHUB_ENV
-          Write-Host "[OK] Bot launch complete"
+
+          # Install fonts system-wide (copy to Windows Fonts folder)
+          $winFonts = "C:\Windows\Fonts"
+          foreach ($f in $fonts) {
+            $src = "$fontDir\$($f[1])"
+            if (Test-Path $src) {
+              Copy-Item $src "$winFonts\$($f[1])" -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Write-Host "[OK] Fonts installed system-wide"
+
+          # Mark setup as done so START.bat skips installation
+          $doneFile = "$botDir\.setup_done"
+          Set-Content -Path $doneFile -Value "setup complete" -ErrorAction SilentlyContinue
+          Write-Host "[OK] Setup marked complete — START.bat will skip install"
+
+      # --- 7. Create Desktop Shortcut for RDPUser -----------------------
+      - name: Create Desktop Shortcut
+        run: |
+          # RDPUser desktop path
+          $rdpDesktop = "C:\Users\RDPUser\Desktop"
+          if (-not (Test-Path $rdpDesktop)) {
+            New-Item -ItemType Directory -Path $rdpDesktop -Force | Out-Null
+          }
+
+          # Create START.bat on desktop (wrapper that calls the real one)
+          $batPath = "$rdpDesktop\START_S2C_Flow.bat"
+          $batLines = @(
+            "@echo off",
+            "title S2C Flow Bot - Starting...",
+            "color 0B",
+            "echo.",
+            "echo  ========================================",
+            "echo    S2C FLOW BOT - Starting...",
+            "echo    Dashboard: http://localhost:5000",
+            "echo  ========================================",
+            "echo.",
+            "cd /d C:\S2C_Flow",
+            "python app.py",
+            "pause"
+          )
+          Set-Content -Path $batPath -Value $batLines -Encoding ASCII
+          Write-Host "[OK] START_S2C_Flow.bat created on RDPUser desktop"
+
+          # Also create a "Dashboard" shortcut to open browser
+          $wsShell = New-Object -ComObject WScript.Shell
+          $shortcut = $wsShell.CreateShortcut("$rdpDesktop\S2C Dashboard.lnk")
+          $shortcut.TargetPath = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          $shortcut.Arguments = "http://localhost:5000"
+          $shortcut.IconLocation = "C:\Program Files\Google\Chrome\Application\chrome.exe,0"
+          $shortcut.Save()
+          Write-Host "[OK] Dashboard shortcut created"
+
+          # Grant RDPUser full access to bot directory
+          icacls "C:\S2C_Flow" /grant "RDPUser:(OI)(CI)F" /T /Q
+          Write-Host "[OK] Permissions granted to RDPUser"
+
+          # Show what's on the desktop
+          Write-Host "`n=== RDPUser Desktop ==="
+          Get-ChildItem $rdpDesktop | Select-Object Name | Format-Table -HideTableHeaders
 
       # --- 8. Install Tailscale ------------------------------------------
       - name: Install Tailscale
@@ -218,71 +267,78 @@ jobs:
       - name: Connection Info
         run: |
           Write-Host ""
-          Write-Host "+==============================================="
-          Write-Host "|       S2C FLOW RDP READY                     |"
-          Write-Host "+===============================================|"
+          Write-Host "+===============================================+"
+          Write-Host "|     S2C FLOW RDP — READY TO USE              |"
+          Write-Host "+===============================================+"
           Write-Host "|  Tailscale IP  : $env:TAILSCALE_IP"
           Write-Host "|  Username      : RDPUser"
           Write-Host "|  Password      : $env:RDP_PASS"
           Write-Host "|  RDP Port      : 3389"
-          Write-Host "|  Dashboard URL : http://$($env:TAILSCALE_IP):5000"
-          Write-Host "+===============================================|"
-          Write-Host "|  From your device (laptop/mobile):           |"
-          Write-Host "|  1. Install Tailscale + login same account    |"
-          Write-Host "|  2. Open browser - Dashboard URL above        |"
-          Write-Host "|  3. Paste proxies - Configure - Start!         |"
-          Write-Host "+==============================================="
-          Write-Host ""
-          Write-Host "BOT IS RUNNING - Dashboard accessible via Tailscale"
+          Write-Host "+===============================================+"
+          Write-Host "|  STEPS AFTER RDP LOGIN:                       |"
+          Write-Host "|  1. Double-click START_S2C_Flow.bat on desktop|"
+          Write-Host "|  2. Wait for Flask dashboard to start         |"
+          Write-Host "|  3. Open Chrome → localhost:5000              |"
+          Write-Host "|  4. Paste proxies + smartlinks → Start!        |"
+          Write-Host "|  5. Bot opens real Chrome windows visually     |"
+          Write-Host "+===============================================+"
+          Write-Host "|  All packages PRE-INSTALLED. No waiting!      |"
+          Write-Host "|  Bot is on Desktop, NOT auto-started.         |"
+          Write-Host "+===============================================+"
 
       # --- 12. Keep Alive + Auto-Restart (5h 30m) ------------------------
-      - name: Keep Alive - Monitor Bot and Schedule Next Session
+      - name: Keep Alive + Auto-Restart
         shell: powershell
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          $waitSeconds   = 19800
-          $checkInterval = 300
-          $elapsed       = 0
-          $botDir        = "C:\s2c_flow"
-          $port          = 5000
+          $waitSeconds   = 19800   # 5h 30m
+          $checkInterval = 300     # 5 min
 
-          Write-Host "[TIMER] Session running... next restart in 5h 30m"
-          Write-Host "[MONITOR] Bot health check every 5 min"
+          Write-Host "[TIMER] Session running... auto-restart in 5h 30m"
+          Write-Host "[INFO] Bot is ready on Desktop. Login via RDP and run START_S2C_Flow.bat"
 
+          # Simple keep-alive: just wait and monitor
+          $elapsed = 0
           while ($elapsed -lt $waitSeconds) {
             Start-Sleep -Seconds $checkInterval
             $elapsed += $checkInterval
             $remaining = $waitSeconds - $elapsed
             $hrs  = [math]::Floor($remaining / 3600)
             $mins = [math]::Floor(($remaining % 3600) / 60)
-
-            $botAlive = $false
-            try {
-              $r = Invoke-WebRequest -Uri "http://localhost:$port" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
-              if ($r.StatusCode -eq 200) { $botAlive = $true }
-            } catch {}
-
-            if ($botAlive) {
-              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [OK] Bot OK | ${hrs}h ${mins}m left | $env:TAILSCALE_IP"
-            } else {
-              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [WARN] Bot not responding - restarting..."
-              $proc = Start-Process -FilePath "python" -ArgumentList "app.py" -WorkingDirectory $botDir -WindowStyle Hidden -PassThru
-              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [RESTART] Bot restarted (PID $($proc.Id))"
-              Start-Sleep -Seconds 15
-            }
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Session alive | ${hrs}h ${mins}m left"
           }
 
-          Write-Host "[RESTART] Triggering next session..."
+          Write-Host "[RESTART] Triggering next session via PAT..."
+
+          if (-not $env:GH_PAT) {
+            Write-Host "[ERROR] GH_PAT secret not set! Auto-restart will fail."
+            Write-Host "[INFO] Add GH_PAT: GitHub Settings → Developer Settings → Tokens → repo scope"
+            exit 1
+          }
+
           $headers = @{
-            "Authorization" = "Bearer ${{ secrets.GITHUB_TOKEN }}"
+            "Authorization" = "Bearer $env:GH_PAT"
             "Accept"        = "application/vnd.github.v3+json"
             "Content-Type"  = "application/json"
           }
           $body = @{ event_type = "rdp-restart" } | ConvertTo-Json
-          try {
-            Invoke-RestMethod `
-              -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" `
-              -Method POST -Headers $headers -Body $body
-            Write-Host "[OK] Next session triggered!"
-          } catch {
-            Write-Host "[WARN] Auto-trigger failed - manual restart needed"
+
+          $maxRetries = 3
+          $success = $false
+          for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+            try {
+              Invoke-RestMethod `
+                -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" `
+                -Method POST -Headers $headers -Body $body
+              Write-Host "[OK] Next session triggered (attempt $attempt)!"
+              $success = $true
+              break
+            } catch {
+              Write-Host "[WARN] Trigger attempt $attempt failed: $_"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $success) {
+            Write-Host "[ERROR] All trigger attempts failed. Manual restart needed."
           }
